@@ -1,7 +1,8 @@
 """
 Снимок ACTIVE-объявлений в памяти процесса: запрос рекламы и события не ходят в Postgres.
 Для сообщений в каналах — ещё язык, темы и доля партнёра каждого канала из партнёрки;
-для формата «Пользователи» — справочники стран, языков и локаций и тайминги баннера в видео.
+для формата «Пользователи» — справочники стран, языков и локаций и тайминги баннера в видео;
+для ленты News — её настройки из «Цен и правил».
 
 Фоновый поток раз в секунду сверяет версию в Redis (её повышает любое сохранение Ad) и
 перечитывает снимок при смене версии и в любом случае раз в 30 с. Самый первый запрос
@@ -73,6 +74,17 @@ class AdEntry:
     promoted_id: int        # id продвигаемого канала — реклама канала не показывается в нём самом
     channel_rule: ChannelRule = None  # только у сообщения в канале
     users_rule: object = None         # audience.UsersRule — только у формата «Пользователи»
+    owner: str = ''                   # рекламодатель: в ответе ленты — не больше одного его объявления
+
+
+@dataclass(frozen=True)
+class FeedSettings:
+    """Лента News из «Цен и правил»: включена ли, в каких лентах, где в ленте реклама и сколько её в ответе"""
+    enabled: bool = False
+    feeds: frozenset = frozenset()
+    first_after_posts: int = 3
+    posts_between: int = 8
+    max_ads: int = 3
 
 
 @dataclass(frozen=True)
@@ -82,6 +94,7 @@ class World:
     languages: frozenset = frozenset()
     locations: LocationIndex = LocationIndex([])
     video: dict = None  # тайминги баннера в видео (start_delay, between_delay, min/max_display_duration)
+    feed: FeedSettings = FeedSettings()
 
 
 def schedule_rule(schedule):
@@ -106,8 +119,8 @@ def _promoted(ad):
     """Что продвигаем. У объявлений до этапа 5а нет promoted_peer — берём имя из ссылки"""
     peer = ad.promoted_peer
     username, peer_type = ad.promoted_username, ad.promoted_type
-    # В поиске карточка всегда с аватаром; в остальных местах — если выбрано «фото канала»
-    show_avatar = ad.placement == Placement.SEARCH or ad.show_channel_picture
+    # В поиске карточка и в ленте пост — всегда с аватаром; в остальных местах — если выбрано «фото канала»
+    show_avatar = ad.placement in (Placement.SEARCH, Placement.FEED_POST) or ad.show_channel_picture
     return {
         'username': username,
         'title': peer.title if peer else '',
@@ -180,6 +193,7 @@ def make_entry(ad, world=None):
         channel_rule=channel_rule(ad.targeting or {}) if ad.placement == Placement.CHANNEL_MESSAGE else None,
         users_rule=(users_rule(ad.targeting or {}, (world or World()).locations.country)
                     if ad.placement in USERS_PLACEMENTS else None),
+        owner=str(ad.user_id),
     )
 
 
@@ -196,7 +210,7 @@ class Snapshot:
         self.world = world or World()
         # Мост старых версий: где ещё крутятся старые заказы (legacy.LegacyIndex); None — не знаем, ищем в Postgres
         self.legacy = legacy
-        search, bots, any_bot, channel_ads, lang_ads, users = {}, {}, [], {}, {}, {}
+        search, bots, any_bot, channel_ads, lang_ads, users, feed = {}, {}, [], {}, {}, {}, {}
         for ad in ads:
             entry = make_entry(ad, self.world)
             self.ads[entry.id] = entry
@@ -219,8 +233,17 @@ class Snapshot:
                     for language in rule.languages:
                         lang_ads.setdefault(language, []).append(entry)
             elif ad.placement in USERS_PLACEMENTS:
-                for country in entry.users_rule.countries:  # страна обязательна — индекс по ней
-                    users.setdefault(ad.placement, {}).setdefault(country, []).append(entry)
+                # Пост в ленте — только в ленте; «Пользователи: сообщение в канале» — ещё и в ленте, если
+                # рекламодатель поставил галочку show_in_feed. В ленте — только фото: видео там не проигрывается
+                # (Android), объявление с видео остаётся в каналах. Страна обязательна — индекс по ней
+                in_feed = (ad.placement == Placement.FEED_POST or (
+                    ad.placement == Placement.USERS_CHANNEL_MESSAGE and ad.show_in_feed)) and (
+                    (entry.payload['media'] or {}).get('type') != 'VIDEO')
+                for country in entry.users_rule.countries:
+                    if ad.placement != Placement.FEED_POST:
+                        users.setdefault(ad.placement, {}).setdefault(country, []).append(entry)
+                    if in_feed:
+                        feed.setdefault(country, []).append(entry)
         # Фраза / имя бота / канал / язык → объявления по убыванию ставки
         self.search = {phrase: _by_price(entries) for phrase, entries in search.items()}
         self.bots = {name: _by_price(entries) for name, entries in bots.items()}
@@ -230,6 +253,8 @@ class Snapshot:
         # Формат «Пользователи» → страна → объявления
         self.users = {placement: {country: _by_price(entries) for country, entries in by_country.items()}
                       for placement, by_country in users.items()}
+        # Лента News → страна → объявления (пост в ленте + «Пользователи: сообщение в канале» с галочкой, без видео)
+        self.feed = {country: _by_price(entries) for country, entries in feed.items()}
 
 
 def load_channels():
@@ -260,6 +285,21 @@ def load_world():
         locations=LocationIndex(locations),
         video={'start_delay': pricing.video_start_delay, 'between_delay': pricing.video_between_delay,
                'min_display_duration': pricing.video_min_display, 'max_display_duration': pricing.video_max_display},
+        feed=feed_settings(pricing),
+    )
+
+
+def feed_settings(pricing):
+    """
+    Настройки ленты News. Число постов и объявлений — не меньше 1 (в форме админки это проверяется,
+    но строку могли поправить и в обход неё): реклама над самым первым постом приложению не нужна
+    """
+    return FeedSettings(
+        enabled=pricing.feed_ads_enabled,
+        feeds=frozenset(pricing.feed_enabled_for),
+        first_after_posts=max(pricing.feed_first_after_posts, 1),
+        posts_between=max(pricing.feed_posts_between, 1),
+        max_ads=max(pricing.feed_max_ads, 1),
     )
 
 

@@ -309,6 +309,8 @@ TARGETING_FIELDS = {
     Placement.USERS_CHANNEL_MESSAGE: {**_USERS_FIELDS, 'politics': _politics},
     Placement.USERS_VIDEO_BANNER: {**_USERS_FIELDS, 'politics': _politics},
     Placement.USERS_BOT_BANNER: _USERS_FIELDS,  # в баннере в боте галочек про политику нет
+    # Пост в ленте News — таргетинг «Пользователей»; у ленты нет канала — нет и галочек про политику
+    Placement.FEED_POST: _USERS_FIELDS,
 }
 # Поля, где каждое имя должно оказаться каналом (храним {username, id}) или ботом (по username)
 CHANNEL_FIELDS = ('channels', 'exclude_channels', 'channel_audiences', 'exclude_channel_audiences')

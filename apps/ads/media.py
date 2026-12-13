@@ -2,6 +2,12 @@
 Медиа объявлений v2: проверки по СОДЕРЖИМОМУ файла (Pillow — фото, ffprobe — видео)
 и фоновая обработка видео. Расширение говорит, что ждём, а содержимое обязано ему соответствовать:
 PNG с расширением .mp4 ffprobe не примет. Тексты ошибок Telegram — дословно.
+
+Кадр: сообщение в канале — 16:9, ширина от 640 px (как у Telegram); пост в ленте News — только фото
+(видео в ленте не проигрывается у Android), от 4:5 до 16:9 (лучше 1:1 или 4:5: в компактной ленте картинка
+обрезается до квадрата по центру), ширина от 720 px.
+Медиа загружается до объявления: место показа приходит в запросе загрузки (по умолчанию — правило
+сообщения в канале), а при прикреплении к объявлению кадр проверяется ещё раз — по его месту показа.
 """
 import logging
 import os
@@ -15,7 +21,7 @@ from decimal import Decimal
 from django.core.files import File
 from PIL import Image, UnidentifiedImageError
 
-from apps.ads.models import AdMedia
+from apps.ads.models import AdMedia, Placement
 from apps.common.media import SCALE_KEEP_UP_TO_1280, probe_video, transcode_to_h264
 
 logger = logging.getLogger(__name__)
@@ -26,11 +32,16 @@ RATIO_TOLERANCE = Decimal('0.01')  # ±1%
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 MAX_VIDEO_BYTES = 20 * 1024 * 1024
 MIN_DURATION, MAX_DURATION = 3, 60
+FEED_MIN_WIDTH = 720
+FEED_MIN_RATIO, FEED_MAX_RATIO = Decimal(4) / Decimal(5), Decimal(16) / Decimal(9)
 
 ERR_RATIO = 'The aspect ratio must be 16:9.'
 ERR_PHOTO_SIZE = 'Photo size must not exceed 5 MB.'
 ERR_VIDEO_SIZE = 'Размер видео — не больше 20 МБ'
 ERR_WIDTH = f'Ширина — не меньше {MIN_WIDTH} px'
+ERR_FEED_WIDTH = f'Для ленты News ширина — не меньше {FEED_MIN_WIDTH} px'
+ERR_FEED_RATIO = 'Для ленты News соотношение сторон — от 4:5 до 16:9 (лучше 1:1 или 4:5)'
+ERR_FEED_VIDEO = 'В ленте News — только фото: видео там не проигрывается'
 ERR_DURATION = f'Длительность видео — от {MIN_DURATION} до {MAX_DURATION} секунд'
 ERR_NOT_PHOTO = 'Файл не похож на фото jpg/png (или не совпадает с расширением)'
 ERR_NOT_VIDEO = 'Файл не похож на видео mp4/mov (или не совпадает с расширением)'
@@ -55,12 +66,17 @@ class MediaInfo:
     duration: Decimal | None = None
 
 
-def inspect_upload(uploaded):
-    """Проверка загруженного файла по содержимому. MediaError с понятным текстом, если не подходит"""
+def inspect_upload(uploaded, placement=None):
+    """
+    Проверка загруженного файла по содержимому. MediaError с понятным текстом, если не подходит.
+    placement — для какого места показа (кадр у поста в ленте свой); None — сообщение в канале
+    """
     ext = os.path.splitext(uploaded.name or '')[1].lstrip('.').lower()
     if ext in PHOTO_FORMATS:
-        return _inspect_photo(uploaded, ext)
+        return _inspect_photo(uploaded, ext, placement)
     if ext in VIDEO_EXTENSIONS:
+        if placement == Placement.FEED_POST:
+            raise MediaError(ERR_FEED_VIDEO)
         if uploaded.size > MAX_VIDEO_BYTES:
             raise MediaError(ERR_VIDEO_SIZE)
         with _local_path(uploaded, ext) as path:
@@ -68,7 +84,7 @@ def inspect_upload(uploaded):
     raise MediaError(ERR_EXTENSION)
 
 
-def _inspect_photo(uploaded, ext):
+def _inspect_photo(uploaded, ext, placement=None):
     if uploaded.size > MAX_PHOTO_BYTES:
         raise MediaError(ERR_PHOTO_SIZE)
     try:
@@ -88,12 +104,12 @@ def _inspect_photo(uploaded, ext):
         raise MediaError(ERR_NOT_PHOTO)
     finally:
         uploaded.seek(0)
-    _check_frame(width, height)
+    _check_frame(width, height, placement)
     return MediaInfo(AdMedia.MediaType.PHOTO, ext, width, height)
 
 
 def inspect_video(path, ext='mp4'):
-    """ffprobe (только mp4/mov, только локальный файл): видеодорожка, 16:9, ширина, длительность"""
+    """ffprobe (только mp4/mov, только локальный файл): видеодорожка, кадр, ширина, длительность"""
     try:
         data = probe_video(path)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, OSError):
@@ -106,7 +122,7 @@ def inspect_video(path, ext='mp4'):
         raise MediaError(ERR_NOT_VIDEO)
     if abs(_rotation(stream)) % 180 == 90:
         width, height = height, width  # видео с телефона, повёрнутое метаданными
-    _check_frame(width, height)
+    _check_frame(width, height)  # видео — только у сообщения в канале
     if not MIN_DURATION <= duration <= MAX_DURATION:
         raise MediaError(ERR_DURATION)
     return MediaInfo(AdMedia.MediaType.VIDEO, ext, width, height, duration)
@@ -122,11 +138,29 @@ def _rotation(stream):
         return 0
 
 
-def _check_frame(width, height):
+def frame_error(width, height, placement=None):
+    """
+    Текст ошибки, если кадр не подходит месту показа, иначе None. placement: FEED_POST — правило ленты,
+    остальное — сообщение в канале
+    """
+    if placement == Placement.FEED_POST:
+        if width < FEED_MIN_WIDTH:
+            return ERR_FEED_WIDTH
+        if height <= 0 or not (FEED_MIN_RATIO * (1 - RATIO_TOLERANCE) <= Decimal(width) / Decimal(height)
+                               <= FEED_MAX_RATIO * (1 + RATIO_TOLERANCE)):
+            return ERR_FEED_RATIO
+        return None
     if width < MIN_WIDTH:
-        raise MediaError(ERR_WIDTH)
+        return ERR_WIDTH
     if height <= 0 or abs(Decimal(width) / Decimal(height) - ASPECT_RATIO) > ASPECT_RATIO * RATIO_TOLERANCE:
-        raise MediaError(ERR_RATIO)
+        return ERR_RATIO
+    return None
+
+
+def _check_frame(width, height, placement=None):
+    error = frame_error(width, height, placement)
+    if error:
+        raise MediaError(error)
 
 
 class _local_path:
@@ -150,9 +184,12 @@ class _local_path:
             os.unlink(self.tmp.name)
 
 
-def save_upload(user, uploaded):
-    """Проверяет файл и сохраняет AdMedia (фото — сразу READY, видео — PROCESSING до перекодирования)"""
-    info = inspect_upload(uploaded)
+def save_upload(user, uploaded, placement=None):
+    """
+    Проверяет файл и сохраняет AdMedia (фото — сразу READY, видео — PROCESSING до перекодирования).
+    placement — для какого места показа загружают (кадр у поста в ленте свой)
+    """
+    info = inspect_upload(uploaded, placement)
     media = AdMedia(user=user, media_type=info.media_type, width=info.width, height=info.height,
                     duration=info.duration, size=uploaded.size,
                     status=AdMedia.Status.READY if info.media_type == AdMedia.MediaType.PHOTO

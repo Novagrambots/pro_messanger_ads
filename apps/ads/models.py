@@ -5,6 +5,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
 from django.db.models import F, Q
 from django.utils import timezone
@@ -21,11 +22,18 @@ class Placement(models.TextChoices):
     USERS_VIDEO_BANNER = 'USERS_VIDEO_BANNER', 'Пользователи: баннер в видео'
     USERS_BOT_BANNER = 'USERS_BOT_BANNER', 'Пользователи: баннер в боте'
     CHANNEL_MESSAGE = 'CHANNEL_MESSAGE', 'Каналы: сообщение в канале'
+    FEED_POST = 'FEED_POST', 'Лента News: пост'
 
 
-USERS_PLACEMENTS = (Placement.USERS_CHANNEL_MESSAGE, Placement.USERS_VIDEO_BANNER, Placement.USERS_BOT_BANNER)
-# Фото или видео в объявлении — только у сообщения в канале
-MEDIA_PLACEMENTS = (Placement.CHANNEL_MESSAGE, Placement.USERS_CHANNEL_MESSAGE)
+# Таргетинг по зрителю (страна, город, язык, устройство, интересы): формат «Пользователи» и пост в ленте News
+USERS_PLACEMENTS = (Placement.USERS_CHANNEL_MESSAGE, Placement.USERS_VIDEO_BANNER, Placement.USERS_BOT_BANNER,
+                    Placement.FEED_POST)
+# Фото или видео в объявлении — только у сообщения в канале и поста в ленте
+MEDIA_PLACEMENTS = (Placement.CHANNEL_MESSAGE, Placement.USERS_CHANNEL_MESSAGE, Placement.FEED_POST)
+# Что может попасть в ленту News (слот FEED): пост в ленте и «Пользователи: сообщение в канале»,
+# если рекламодатель сам поставил галочку show_in_feed (D1 из FEED_ADS_BACKEND_SPEC, но по ТЗ Android —
+# по умолчанию в ленте только пост в ленте) и в объявлении нет видео
+FEED_PLACEMENTS = (Placement.FEED_POST, Placement.USERS_CHANNEL_MESSAGE)
 
 AD_FORMATS = {
     Placement.SEARCH: 'search',
@@ -34,7 +42,14 @@ AD_FORMATS = {
     Placement.USERS_VIDEO_BANNER: 'users',
     Placement.USERS_BOT_BANNER: 'users',
     Placement.CHANNEL_MESSAGE: 'channels',
+    Placement.FEED_POST: 'feed',
 }
+
+
+class Feed(models.TextChoices):
+    """Лента в разделе News приложения (context.feed запроса рекламы)"""
+    FOR_YOU = 'FOR_YOU', 'For you'
+    ADDED = 'ADDED', 'Added'
 
 
 class AdStatus(models.TextChoices):
@@ -91,6 +106,8 @@ class AdPricing(models.Model):
     min_cpm_users_video_banner = models.PositiveIntegerField('Мин. CPM: пользователи — баннер в видео', default=1000)
     min_cpm_users_bot_banner = models.PositiveIntegerField('Мин. CPM: пользователи — баннер в боте', default=1000)
     min_cpm_channel_message = models.PositiveIntegerField('Мин. CPM: каналы — сообщение в канале', default=1000)
+    # Миграция 0014 ставит его равным min_cpm_channel_message, пока цену не задаст бизнес
+    min_cpm_feed_post = models.PositiveIntegerField('Мин. CPM: лента News — пост', default=1000, db_default=1000)
 
     channel_picture_markup_percent = models.DecimalField(
         'Наценка за фото канала, %', max_digits=6, decimal_places=2, default=Decimal('30'))
@@ -113,6 +130,21 @@ class AdPricing(models.Model):
     video_between_delay = models.PositiveSmallIntegerField('Видео: следующий баннер через, с', default=120)
     video_min_display = models.PositiveSmallIntegerField('Видео: закрыть можно через, с', default=9)
     video_max_display = models.PositiveSmallIntegerField('Видео: баннер скрывается через, с', default=30)
+
+    # Лента News (слот FEED): выключатель, где в ленте реклама и сколько её в одном ответе.
+    # Выключено — FEED всегда отвечает {"ads": []}, и приложение показывает рекламу Telegram
+    feed_ads_enabled = models.BooleanField('Лента News: реклама включена', default=False, db_default=False)
+    feed_in_for_you = models.BooleanField('Лента News: в «For you»', default=True, db_default=True)
+    feed_in_added = models.BooleanField('Лента News: в «Added»', default=True, db_default=True)
+    feed_first_after_posts = models.PositiveSmallIntegerField(
+        'Лента News: первая реклама после поста №', default=3, db_default=3,
+        validators=[MinValueValidator(1), MaxValueValidator(50)], help_text='1–50')
+    feed_posts_between = models.PositiveSmallIntegerField(
+        'Лента News: дальше — одна реклама каждые N постов', default=8, db_default=8,
+        validators=[MinValueValidator(1), MaxValueValidator(100)], help_text='1–100')
+    feed_max_ads = models.PositiveSmallIntegerField(
+        'Лента News: объявлений в одном ответе, не больше', default=3, db_default=3,
+        validators=[MinValueValidator(1), MaxValueValidator(5)], help_text='1–5')
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -125,6 +157,11 @@ class AdPricing(models.Model):
     def clean(self):
         if self.video_min_display > self.video_max_display:
             raise ValidationError({'video_min_display': 'Закрыть можно не позже, чем баннер скроется сам'})
+
+    @property
+    def feed_enabled_for(self):
+        """В каких лентах News показываем рекламу (если она там вообще включена)"""
+        return [feed for feed, on in ((Feed.FOR_YOU, self.feed_in_for_you), (Feed.ADDED, self.feed_in_added)) if on]
 
     @classmethod
     def load(cls):
@@ -260,6 +297,10 @@ class Ad(models.Model):
     # db_default — чтобы код без этого поля (откат) мог создавать объявления
     label_style = models.CharField('Подпись', max_length=10, choices=LabelStyle.choices,
                                    default=LabelStyle.NOVAGRAM, db_default=LabelStyle.NOVAGRAM)
+    # «Пользователи: сообщение в канале» показывается и в ленте News (как пост), если рекламодатель
+    # поставил галочку (и в объявлении нет видео). Настройка — без модерации. У остальных форматов ни на что
+    # не влияет
+    show_in_feed = models.BooleanField('Показывать и в ленте News', default=False, db_default=False)
 
     # Деньги и ставка
     cpm = models.PositiveIntegerField('CPM, сум', help_text='Цена 1000 показов, целые сумы')
@@ -559,7 +600,7 @@ class Ad(models.Model):
                 self.start_date = None  # дата старта имеет смысл только на паузе
 
         for field in ('title', 'cpm', 'daily_limit', 'views_per_user_per_day', 'start_date', 'end_date',
-                      'schedule', 'label_style'):
+                      'schedule', 'label_style', 'show_in_feed'):
             if field in changes:
                 setattr(self, field, changes[field])
 
@@ -765,6 +806,33 @@ class AdDailyStat(models.Model):
         return f'{self.ad_id} {self.date}: {self.views} показов, {self.clicks} кликов'
 
 
+class AdFeedDailyStat(models.Model):
+    """
+    Та же статистика, но только показы в ленте News — по лентам (For you / Added). Входит в AdDailyStat
+    (там — все места показа вместе): у поста в ленте суммы по лентам совпадают с AdDailyStat, а у
+    «Пользователи: сообщение в канале» отсюда видно, сколько пришло из ленты. Пишет только сброс показов
+    """
+    ad = models.ForeignKey(Ad, on_delete=models.CASCADE, related_name='feed_stats', verbose_name='Объявление')
+    date = models.DateField('Сутки')
+    feed = models.CharField('Лента', max_length=10, choices=Feed.choices)
+    views = models.PositiveIntegerField('Платные показы', default=0)
+    free_views = models.PositiveIntegerField('Бесплатные показы', default=0)
+    clicks = models.PositiveIntegerField('Клики', default=0)
+    actions = models.PositiveIntegerField('Действия', default=0)
+    spent = models.DecimalField('Потрачено', max_digits=19, decimal_places=6, default=Decimal('0'))
+
+    class Meta:
+        verbose_name = 'Статистика в ленте News за сутки'
+        verbose_name_plural = 'Статистика в ленте News за сутки'
+        ordering = ['-date', 'feed']
+        constraints = [
+            models.UniqueConstraint(fields=['ad', 'date', 'feed'], name='ad_feed_daily_stat_unique_day'),
+        ]
+
+    def __str__(self):
+        return f'{self.ad_id} {self.date} {self.feed}: {self.views} показов, {self.clicks} кликов'
+
+
 class FlushBatch(models.Model):
     """Записанная пачка сброса показов — чтобы одна пачка не попала в Postgres дважды"""
     id = models.UUIDField(primary_key=True)
@@ -803,6 +871,8 @@ class AdReport(models.Model):
     viewer_key = models.CharField('Зритель (HMAC)', max_length=32)
     reason = models.CharField('Причина', max_length=16, choices=Reason.choices)
     details = models.CharField('Подробности', max_length=500, blank=True, default='')
+    # Где показали (из random_id): SEARCH, BOT, CHANNEL_MESSAGE, VIDEO, FEED; пусто — жалобы до слота FEED
+    slot = models.CharField('Где показали', max_length=16, blank=True, default='', db_default='')
     status = models.CharField('Статус', max_length=10, choices=Status.choices, default=Status.NEW, db_index=True)
     reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                                     related_name='+', verbose_name='Кто просмотрел')
@@ -883,6 +953,8 @@ class AdDraft(models.Model):
     def data_from_ad(ad):
         """Объявление → данные формы создания (текущий креатив, таргетинг в формате ввода)"""
         data = {field: getattr(ad, field) for field in DRAFT_COPY_FIELDS}
+        if ad.placement == Placement.USERS_CHANNEL_MESSAGE:
+            data['show_in_feed'] = ad.show_in_feed  # галочка есть только у этого формата
         data['media'] = str(ad.media_id) if ad.media_id else None
         # Каналы хранятся как {username, id}, а форма шлёт просто имена
         targeting = {key: [item['username'] if isinstance(item, dict) else item for item in value]
@@ -939,6 +1011,9 @@ class ServeTrafficHour(models.Model):
     user_agent = models.CharField('User-Agent', max_length=64, help_text='Первый продукт: Novagram/89, okhttp/3.14.9')
     requests = models.PositiveIntegerField('Запросы', default=0)
     filled = models.PositiveIntegerField('С объявлением', default=0)
+    # Лента News считается отдельно: у неё свои объёмы и fill rate, в алерты о падении трафика она не входит
+    feed_requests = models.PositiveIntegerField('Лента News: запросы', default=0, db_default=0)
+    feed_filled = models.PositiveIntegerField('Лента News: с объявлением', default=0, db_default=0)
 
     class Meta:
         verbose_name = 'Трафик выдачи за час'

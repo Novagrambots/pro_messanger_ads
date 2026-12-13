@@ -241,17 +241,23 @@ REVIEW_REPORT_RESPONSE = {
 }
 
 
+REPORT_SLOTS = ['SEARCH', 'BOT', 'CHANNEL_MESSAGE', 'VIDEO', 'FEED']  # AdReport.slot (из random_id)
+
+
 class AdReportsListView(generics.ListAPIView):
     """
     Жалобы зрителей, сгруппированные по объявлению: больше жалоб — выше. Фильтр ?status=NEW|REVIEWED
-    (без него — все). Заблокировать объявление — обычным POST /api/moderation/ads/<id>/block/
+    (без него — все) и ?slot=SEARCH|BOT|CHANNEL_MESSAGE|VIDEO|FEED — где показали.
+    Заблокировать объявление — обычным POST /api/moderation/ads/<id>/block/
     """
     serializer_class = AdReportGroupSerializer
     permission_classes = [IsModerator]
     pagination_class = StandardResultsSetPagination
 
     @extend_schema(parameters=[OpenApiParameter('status', str, enum=AdReport.Status.values,
-                                                description='Статус жалобы; без параметра — все')])
+                                                description='Статус жалобы; без параметра — все'),
+                               OpenApiParameter('slot', str, enum=REPORT_SLOTS,
+                                                description='Где показали объявление; без параметра — везде')])
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
 
@@ -262,6 +268,10 @@ class AdReportsListView(generics.ListAPIView):
         if status_value in AdReport.Status.values:
             reports = reports.filter(status=status_value)
             in_group = Q(reports__status=status_value)
+        slot = self.request.query_params.get('slot')
+        if slot in REPORT_SLOTS:
+            reports = reports.filter(slot=slot)
+            in_group &= Q(reports__slot=slot)
         return (Ad.objects.filter(pk__in=reports.values('ad_id'))
                 .annotate(reports_count=Count('reports', filter=in_group),
                           last_report_at=Max('reports__created_at', filter=in_group))

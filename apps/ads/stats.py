@@ -8,7 +8,9 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from apps.billing.services import format_money
 
-from .models import AdDailyStat, Placement, USERS_PLACEMENTS
+from django.db.models import Sum
+
+from .models import FEED_PLACEMENTS, USERS_PLACEMENTS, AdDailyStat, AdFeedDailyStat, Feed, Placement
 
 RATIO_PLACES = 6
 MONEY_STEP = Decimal('0.000001')
@@ -66,5 +68,28 @@ def period(ad, start, end):
         days.append({'date': day, **values, 'spent': format_money(Decimal(values['spent']))})
         day += timedelta(days=1)
     summary = metrics(totals['views'] + totals['free_views'], totals['clicks'], totals['actions'], totals['spent'])
-    return {'from': start, 'to': end, 'days': days,
-            'totals': {**totals, 'spent': format_money(totals['spent']), **summary}}
+    result = {'from': start, 'to': end, 'days': days,
+              'totals': {**totals, 'spent': format_money(totals['spent']), **summary}}
+    if ad.placement in FEED_PLACEMENTS:
+        result['feed'] = feed_period(ad, start, end)
+    return result
+
+
+FEED_FIELDS = ('views', 'free_views', 'clicks', 'actions', 'spent')
+
+
+def feed_period(ad, start, end):
+    """
+    Сколько из показов за период пришло из ленты News — по лентам (FOR_YOU / ADDED), итоги и метрики.
+    У поста в ленте это все его показы; у «Пользователи: сообщение в канале» — часть (остальное — в каналах)
+    """
+    rows = {row['feed']: row for row in AdFeedDailyStat.objects.filter(ad=ad, date__range=(start, end))
+            .values('feed').annotate(**{field: Sum(field) for field in FEED_FIELDS})}
+    result = {}
+    for feed in Feed.values:
+        row = rows.get(feed) or {}
+        values = {field: row.get(field) or 0 for field in FEED_FIELDS}
+        spent = Decimal(values['spent'])
+        result[feed] = {**values, 'spent': format_money(spent),
+                        **metrics(values['views'] + values['free_views'], values['clicks'], values['actions'], spent)}
+    return result

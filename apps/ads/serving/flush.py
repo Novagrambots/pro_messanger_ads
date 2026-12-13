@@ -12,6 +12,7 @@
 
 Заработок каналов-партнёров едет в тех же дельтах объявления и пишется в той же транзакции:
 ChannelEarning += и агрегат EarningTransaction на пару (канал, объявление).
+Показы в ленте News — тоже в этих дельтах (поля «F:…»): AdFeedDailyStat += в той же транзакции.
 """
 import logging
 import time
@@ -24,7 +25,7 @@ from django.db import connection, transaction
 from django.db.models import F
 from django.utils import timezone
 
-from apps.ads.models import Ad, AdDailyStat, AdStatus, FlushBatch
+from apps.ads.models import Ad, AdDailyStat, AdFeedDailyStat, AdStatus, FlushBatch
 from apps.partner.models import ChannelEarning, EarningTransaction
 
 from . import store as S
@@ -88,12 +89,14 @@ def _apply_locked(batch_id, ad_ids):
     pipe = S.store().redis.pipeline(transaction=False)
     for ad_id in ad_ids:
         pipe.hgetall(S.flush_key(batch_id, ad_id))
-    rows, partner_rows = [], []
+    rows, partner_rows, feed_rows = [], [], []
     for ad_id, fields in zip(ad_ids, pipe.execute()):
         ad = ads.get(ad_id)
         if ad is None or not fields:
             continue
         per_day, partners = _parse_delta(fields)
+        feed_rows += [(ad.pk, day, feed, d['v'], d['fv'], d['c'], d['a'], Decimal(d['s']) / 1000)
+                      for (day, feed), d in _parse_feed_delta(fields).items()]
         # При обрезке трат (аномалия) заработок партнёра не трогаем: показы были, ошибка — платформы
         spent = _clamp_to_budget(ad, per_day)
         updates = {'spent': F('spent') + spent} if spent else {}
@@ -107,6 +110,7 @@ def _apply_locked(batch_id, ad_ids):
                  for day, d in per_day.items()]
         partner_rows += [(ad.pk, channel_id, *earned) for channel_id, earned in partners.items()]
     _upsert_stats(rows)
+    _upsert_feed_stats(feed_rows)
     _accrue_partners(partner_rows)
     FlushBatch.objects.create(id=batch_id, ads_count=len(ad_ids))
     return len(ads)
@@ -115,7 +119,8 @@ def _apply_locked(batch_id, ad_ids):
 def _parse_delta(fields):
     """
     {'20261017:v': '3', 'p:-100…': '1500000', 'pv:-100…': '3', ...} →
-    ({date: {'v': 3, 'fv': 0, 'c': 0, 'a': 0, 'o': 0, 's': 3000}}, {channel_id: [миллионные сума, показы]})
+    ({date: {'v': 3, 'fv': 0, 'c': 0, 'a': 0, 'o': 0, 's': 3000}}, {channel_id: [миллионные сума, показы]}).
+    Поля по ленте News («F:…») — в _parse_feed_delta
     """
     per_day, partners = {}, {}
     for field, value in fields.items():
@@ -123,10 +128,25 @@ def _parse_delta(fields):
         if prefix in ('p', 'pv'):
             partners.setdefault(int(rest), [0, 0])[0 if prefix == 'p' else 1] += int(value)
             continue
+        if prefix == 'F':
+            continue
         counters = per_day.setdefault(datetime.strptime(prefix, '%Y%m%d').date(),
                                       {'v': 0, 'fv': 0, 'c': 0, 'a': 0, 'o': 0, 's': 0})
         counters[rest] += int(value)
     return per_day, partners
+
+
+def _parse_feed_delta(fields):
+    """{'F:FOR_YOU:20261212:v': '3', ...} → {(date, 'FOR_YOU'): {'v': 3, 'fv': 0, 'c': 0, 'a': 0, 's': 3000}}"""
+    per_feed = {}
+    for field, value in fields.items():
+        if not field.startswith('F:'):
+            continue
+        _, feed, day, kind = field.split(':')
+        counters = per_feed.setdefault((datetime.strptime(day, '%Y%m%d').date(), feed),
+                                       {'v': 0, 'fv': 0, 'c': 0, 'a': 0, 's': 0})
+        counters[kind] += int(value)
+    return per_feed
 
 
 def _clamp_to_budget(ad, per_day):
@@ -171,6 +191,21 @@ def _upsert_stats(rows):
            f'views = {table}.views + EXCLUDED.views, free_views = {table}.free_views + EXCLUDED.free_views, '
            f'clicks = {table}.clicks + EXCLUDED.clicks, actions = {table}.actions + EXCLUDED.actions, '
            f'video_opens = {table}.video_opens + EXCLUDED.video_opens, spent = {table}.spent + EXCLUDED.spent')
+    with connection.cursor() as cursor:
+        cursor.execute(sql, [value for row in rows for value in row])
+
+
+def _upsert_feed_stats(rows):
+    """AdFeedDailyStat += дельты по лентам News одним INSERT ... ON CONFLICT DO UPDATE"""
+    if not rows:
+        return
+    table = connection.ops.quote_name(AdFeedDailyStat._meta.db_table)
+    values = ', '.join(['(%s, %s, %s, %s, %s, %s, %s, %s)'] * len(rows))
+    sql = (f'INSERT INTO {table} (ad_id, date, feed, views, free_views, clicks, actions, spent) '
+           f'VALUES {values} ON CONFLICT (ad_id, date, feed) DO UPDATE SET '
+           f'views = {table}.views + EXCLUDED.views, free_views = {table}.free_views + EXCLUDED.free_views, '
+           f'clicks = {table}.clicks + EXCLUDED.clicks, actions = {table}.actions + EXCLUDED.actions, '
+           f'spent = {table}.spent + EXCLUDED.spent')
     with connection.cursor() as cursor:
         cursor.execute(sql, [value for row in rows for value in row])
 

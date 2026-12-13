@@ -3,11 +3,14 @@
 
 Клиент просит рекламу для слота (места в приложении), сервер собирает кандидатов из всех
 форматов этого слота, как у Telegram: канал — сообщение в канале + Пользователи; бот — бот +
-Пользователи; видео — баннер в видео (Пользователи); поиск — поиск.
+Пользователи; видео — баннер в видео (Пользователи); поиск — поиск; лента News — пост в ленте +
+«Пользователи: сообщение в канале» (если рекламодатель поставил галочку show_in_feed и нет видео).
+Лента одна на два названия: iOS шлёт FEED, Android — NEWS_FEED (Slot.ALIASES).
 
 Подходит: ACTIVE (есть в снимке), расписание разрешает текущий час, остаток бюджета в Redis
 ≥ цены показа, дневной лимит не исчерпан, зрителю сегодня показали меньше лимита.
-Аукцион — один на слот: наибольший CPM, при равенстве — случайный.
+Аукцион — один на слот: наибольший CPM, при равенстве — случайный. Лента берёт сразу несколько
+объявлений (pick_many): по убыванию CPM, без повторов, от рекламодателя — не больше одного.
 """
 import random
 import re
@@ -58,7 +61,9 @@ class Slot:
     BOT = 'BOT'
     CHANNEL_MESSAGE = 'CHANNEL_MESSAGE'
     VIDEO = 'VIDEO'
-    ALL = (SEARCH, BOT, CHANNEL_MESSAGE, VIDEO)
+    FEED = 'FEED'  # лента News (For you / Added): несколько объявлений в ответе и где их ставить
+    ALL = (SEARCH, BOT, CHANNEL_MESSAGE, VIDEO, FEED)
+    ALIASES = {'NEWS_FEED': FEED}  # так ленту называет Android (его ТЗ); iOS шлёт FEED
     IN_CHANNEL = (CHANNEL_MESSAGE, VIDEO)  # контекст — канал (идёт в историю зрителя и в токен)
 
 
@@ -98,10 +103,20 @@ def users_in_channel(snapshot, placement, channel_id, profile):
             if entry.promoted_id != channel_id]
 
 
+def feed_candidates(snapshot, profile):
+    """
+    Лента News: объявления страны зрителя, которым он подходит. Канала у ленты нет — галочка политики
+    («только политика» / «без политики») в ленте не выполнима, такие объявления туда не идут
+    """
+    if profile is None or profile.country is None:
+        return []
+    return [entry for entry in snapshot.feed.get(profile.country, ()) if audience.matches(entry.users_rule, profile)]
+
+
 def candidates_for(snapshot, slot, key, profile=None):
     """
-    Кандидаты слота: key — нормализованная фраза поиска, имя бота или id канала;
-    profile — audience.Viewer (для формата «Пользователи»)
+    Кандидаты слота: key — нормализованная фраза поиска, имя бота, id канала или лента News;
+    profile — audience.Viewer (для формата «Пользователи» и ленты)
     """
     if slot == Slot.SEARCH:
         return snapshot.search.get(key, ())
@@ -116,12 +131,15 @@ def candidates_for(snapshot, slot, key, profile=None):
                 *users_in_channel(snapshot, Placement.USERS_CHANNEL_MESSAGE, key, profile)]
     if slot == Slot.VIDEO:
         return users_in_channel(snapshot, Placement.USERS_VIDEO_BANNER, key, profile)
+    if slot == Slot.FEED:
+        return feed_candidates(snapshot, profile)
     return ()
 
 
-def pick(snapshot, slot, key, viewer, now=None, profile=None, skip_user_accounts=False):
+def eligible(snapshot, slot, key, viewer, now=None, profile=None, skip_user_accounts=False):
     """
-    Объявление для показа (AdEntry) или None. Один поход в Redis на всех кандидатов.
+    Кандидаты слота, которые можно показать прямо сейчас: расписание, остаток бюджета, дневной лимит,
+    частота зрителю. Один поход в Redis на всех кандидатов.
     skip_user_accounts — клиент не умеет показывать аккаунт пользователя (skips_user_accounts: Android
     до 1.4.0 — только канал и бот): такие объявления в его аукционе не участвуют, иначе выигравший аккаунт —
     ошибка у зрителя
@@ -131,7 +149,7 @@ def pick(snapshot, slot, key, viewer, now=None, profile=None, skip_user_accounts
                   if allowed_now(entry.schedule, now)
                   and not (skip_user_accounts and entry.payload['promoted']['type'] == USER_ACCOUNT)]
     if not candidates:
-        return None
+        return []
 
     day = S.day_of(now)
     pipe = S.store().redis.pipeline(transaction=False)
@@ -140,7 +158,7 @@ def pick(snapshot, slot, key, viewer, now=None, profile=None, skip_user_accounts
     pipe.hmget(S.freq_key(viewer, day), [entry.id for entry in candidates])
     budgets, dailies, seen = pipe.execute()
 
-    best, best_price = [], None
+    found = []
     for entry, budget, daily, count in zip(candidates, budgets, dailies, seen):
         if budget is None or int(budget) < entry.price:
             continue
@@ -148,8 +166,37 @@ def pick(snapshot, slot, key, viewer, now=None, profile=None, skip_user_accounts
             continue
         if entry.freq_limit and int(count or 0) >= entry.freq_limit:
             continue
+        found.append(entry)
+    return found
+
+
+def pick(snapshot, slot, key, viewer, now=None, profile=None, skip_user_accounts=False):
+    """Объявление для показа (AdEntry) или None: наибольший CPM, при равенстве — случайное"""
+    best, best_price = [], None
+    for entry in eligible(snapshot, slot, key, viewer, now, profile, skip_user_accounts):
         if best_price is None or entry.price > best_price:
             best, best_price = [entry], entry.price
         elif entry.price == best_price:
             best.append(entry)
     return random.choice(best) if best else None
+
+
+def pick_many(snapshot, slot, key, viewer, limit, now=None, profile=None, skip_user_accounts=False):
+    """
+    До limit объявлений (лента News). Порядок ответа — порядок в ленте: самое дорогое — в первый слот,
+    при равном CPM — случайно. Одно объявление не повторяется, от одного рекламодателя — не больше одного
+    (иначе его объявления шли бы подряд)
+    """
+    found = eligible(snapshot, slot, key, viewer, now, profile, skip_user_accounts)
+    random.shuffle(found)
+    found.sort(key=lambda entry: -entry.price)  # сортировка устойчивая: равные по CPM остаются перемешанными
+    picked, ads, owners = [], set(), set()
+    for entry in found:
+        if entry.id in ads or entry.owner in owners:
+            continue
+        picked.append(entry)
+        ads.add(entry.id)
+        owners.add(entry.owner)
+        if len(picked) >= limit:
+            break
+    return picked

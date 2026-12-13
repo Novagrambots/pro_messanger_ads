@@ -115,7 +115,8 @@ class AdReportSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AdReport
-        fields = ['id', 'reason', 'details', 'status', 'created_at', 'reviewed_by', 'reviewed_by_name', 'reviewed_at']
+        fields = ['id', 'reason', 'details', 'slot', 'status', 'created_at', 'reviewed_by', 'reviewed_by_name',
+                  'reviewed_at']
         read_only_fields = fields
 
 
