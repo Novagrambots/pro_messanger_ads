@@ -52,6 +52,10 @@ class Feed(models.TextChoices):
     ADDED = 'ADDED', 'Added'
 
 
+# Реклама в ленте не чаще чем через 5 постов (и первая — не раньше 5-го поста): чаще — уже навязчиво
+FEED_MIN_POSTS = 5
+
+
 class AdStatus(models.TextChoices):
     IN_REVIEW = 'IN_REVIEW', 'На модерации'
     ACTIVE = 'ACTIVE', 'Активно'
@@ -137,11 +141,11 @@ class AdPricing(models.Model):
     feed_in_for_you = models.BooleanField('Лента News: в «For you»', default=True, db_default=True)
     feed_in_added = models.BooleanField('Лента News: в «Added»', default=True, db_default=True)
     feed_first_after_posts = models.PositiveSmallIntegerField(
-        'Лента News: первая реклама после поста №', default=3, db_default=3,
-        validators=[MinValueValidator(1), MaxValueValidator(50)], help_text='1–50')
+        'Лента News: первая реклама после поста №', default=10, db_default=10,
+        validators=[MinValueValidator(FEED_MIN_POSTS), MaxValueValidator(50)], help_text='5–50')
     feed_posts_between = models.PositiveSmallIntegerField(
-        'Лента News: дальше — одна реклама каждые N постов', default=8, db_default=8,
-        validators=[MinValueValidator(1), MaxValueValidator(100)], help_text='1–100')
+        'Лента News: дальше — одна реклама каждые N постов', default=10, db_default=10,
+        validators=[MinValueValidator(FEED_MIN_POSTS), MaxValueValidator(100)], help_text='5–100')
     feed_max_ads = models.PositiveSmallIntegerField(
         'Лента News: объявлений в одном ответе, не больше', default=3, db_default=3,
         validators=[MinValueValidator(1), MaxValueValidator(5)], help_text='1–5')

@@ -22,7 +22,7 @@ from django.conf import settings
 from django.db import close_old_connections, transaction
 from django.db.models import Q
 
-from apps.ads.models import USERS_PLACEMENTS, Ad, AdMedia, AdPricing, AdStatus, Placement
+from apps.ads.models import FEED_MIN_POSTS, USERS_PLACEMENTS, Ad, AdMedia, AdPricing, AdStatus, Placement
 from apps.directories.models import Country, Language, Location, TelegramPeer
 from apps.partner.models import ChannelEarning
 
@@ -82,8 +82,8 @@ class FeedSettings:
     """Лента News из «Цен и правил»: включена ли, в каких лентах, где в ленте реклама и сколько её в ответе"""
     enabled: bool = False
     feeds: frozenset = frozenset()
-    first_after_posts: int = 3
-    posts_between: int = 8
+    first_after_posts: int = 10
+    posts_between: int = 10
     max_ads: int = 3
 
 
@@ -291,14 +291,14 @@ def load_world():
 
 def feed_settings(pricing):
     """
-    Настройки ленты News. Число постов и объявлений — не меньше 1 (в форме админки это проверяется,
-    но строку могли поправить и в обход неё): реклама над самым первым постом приложению не нужна
+    Настройки ленты News. Постов до рекламы и между рекламой — не меньше FEED_MIN_POSTS, объявлений — не меньше 1
+    (в форме админки это проверяется, но строку могли поправить и в обход неё)
     """
     return FeedSettings(
         enabled=pricing.feed_ads_enabled,
         feeds=frozenset(pricing.feed_enabled_for),
-        first_after_posts=max(pricing.feed_first_after_posts, 1),
-        posts_between=max(pricing.feed_posts_between, 1),
+        first_after_posts=max(pricing.feed_first_after_posts, FEED_MIN_POSTS),
+        posts_between=max(pricing.feed_posts_between, FEED_MIN_POSTS),
         max_ads=max(pricing.feed_max_ads, 1),
     )
 

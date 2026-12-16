@@ -9,9 +9,12 @@ Redis — как в test_serving (ADS_REDIS_TEST_URL), гео — тестова
 """
 import json
 from decimal import Decimal
+from importlib import import_module
 from unittest.mock import patch
 
+from django.apps import apps as django_apps
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -136,7 +139,7 @@ class FeedServeTests(FeedBase):
         data = self.feed_ads(max_ads=3)
         self.assertEqual(list(data), ['ads', 'first_after_posts', 'posts_between', 'ttl_seconds'])
         self.assertEqual((data['first_after_posts'], data['posts_between'], data['ttl_seconds']),
-                         (3, 8, settings.ADS_CACHE_TTL))
+                         (10, 10, settings.ADS_CACHE_TTL))
         decoded = [tokens.decode(item['random_id']) for item in data['ads']]
         self.assertEqual([token.ad_id for token in decoded], [str(rich.pk), str(middle.pk), str(cheap.pk)])
         self.assertEqual({(token.feed, token.slot, token.placement) for token in decoded},
@@ -157,9 +160,35 @@ class FeedServeTests(FeedBase):
         self.assertEqual(len(self.served_ids(max_ads=5)), 3)  # больше «объявлений в ответе» из админки (3) — нет
         self.enable_feed(feed_max_ads=5)
         self.assertEqual(len(self.served_ids(max_ads=5)), 4)  # объявлений всего 4
-        self.enable_feed(feed_max_ads=2, feed_first_after_posts=5, feed_posts_between=10)
+        self.enable_feed(feed_max_ads=2, feed_first_after_posts=6, feed_posts_between=12)
         data = self.feed_ads(max_ads=5)
-        self.assertEqual((len(data['ads']), data['first_after_posts'], data['posts_between']), (2, 5, 10))
+        self.assertEqual((len(data['ads']), data['first_after_posts'], data['posts_between']), (2, 6, 12))
+
+    def test_positions_not_closer_than_five_posts(self):
+        """Меньше 5 постов админка не даёт, а строку, поправленную в обход неё, выдача поднимает до 5"""
+        pricing = AdPricing.load()
+        pricing.feed_first_after_posts, pricing.feed_posts_between = 4, 4
+        with self.assertRaises(ValidationError) as error:
+            pricing.full_clean()
+        self.assertEqual(set(error.exception.message_dict), {'feed_first_after_posts', 'feed_posts_between'})
+        pricing.feed_first_after_posts, pricing.feed_posts_between = 5, 5
+        pricing.full_clean()
+
+        self.feed_ad()
+        self.enable_feed(feed_first_after_posts=2, feed_posts_between=1)
+        data = self.feed_ads()
+        self.assertEqual((data['first_after_posts'], data['posts_between']), (5, 5))
+
+    def test_migration_moves_old_defaults_to_ten(self):
+        """0015: нетронутые 3 и 8 → 10 и 10; поставленное в админке остаётся, только не меньше 5"""
+        spacing = import_module('apps.ads.migrations.0015_feed_spacing_10').feed_spacing_10
+        AdPricing.load()
+        cases = [((3, 8), (10, 10)), ((2, 40), (5, 40)), ((7, 3), (7, 5)), ((6, 12), (6, 12))]
+        for before, after in cases:
+            AdPricing.objects.update(feed_first_after_posts=before[0], feed_posts_between=before[1])
+            spacing(django_apps, None)
+            self.assertEqual(AdPricing.objects.values_list('feed_first_after_posts', 'feed_posts_between').get(),
+                             after, before)
 
     def test_one_ad_per_advertiser_and_no_duplicates(self):
         first = self.feed_ad(cpm=3000)
