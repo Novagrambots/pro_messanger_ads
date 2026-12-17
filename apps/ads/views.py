@@ -17,7 +17,7 @@ from rest_framework.views import APIView
 from apps.ads import stats
 from apps.ads.media import MediaError, save_upload
 from apps.ads.models import (DEFAULT_TABLE_COLUMNS, TABLE_COLUMNS, Ad, AdDraft, AdMedia, AdPricing, AdRevision,
-                             AdShare, AdStateError, AdStatus, AdTableSettings)
+                             AdShare, AdStateError, AdStatus, AdTableSettings, Placement)
 from apps.ads.serializers import (AdBudgetTopUpSerializer, AdCreateSerializer, AdDraftSerializer, AdMediaSerializer,
                                   AdPricingSerializer, AdSerializer, AdSharesBulkSerializer, AdSharesSerializer,
                                   AdTableSettingsSerializer, AdUpdateSerializer, BudgetOperationSerializer)
@@ -343,6 +343,18 @@ STATS_RESPONSE = {
                 'cpa': {'type': 'string', 'format': 'decimal', 'nullable': True},
             },
         },
+        'feed': {
+            'type': 'object',
+            'description': 'Только у FEED_POST и USERS_CHANNEL_MESSAGE: показы из ленты News за период — '
+                           'по лентам FOR_YOU и ADDED (входят в totals)',
+            'additionalProperties': {'type': 'object', 'properties': {
+                'views': {'type': 'integer'}, 'free_views': {'type': 'integer'}, 'clicks': {'type': 'integer'},
+                'actions': {'type': 'integer'}, 'spent': {'type': 'string', 'format': 'decimal'},
+                'ctr': {'type': 'number', 'nullable': True}, 'cvr': {'type': 'number', 'nullable': True},
+                'cpc': {'type': 'string', 'format': 'decimal', 'nullable': True},
+                'cpa': {'type': 'string', 'format': 'decimal', 'nullable': True},
+            }},
+        },
     },
 }
 MAX_STATS_PERIOD = timedelta(days=365)
@@ -409,7 +421,11 @@ logger = logging.getLogger(__name__)
 User = get_user_model()
 MEDIA_UPLOAD_REQUEST = {'multipart/form-data': {'type': 'object', 'properties': {
     'file': {'type': 'string', 'format': 'binary',
-             'description': 'Фото jpg/png (до 5 МБ) или видео mp4/mov (до 20 МБ, 3–60 с); 16:9, ширина от 640 px'},
+             'description': 'Фото jpg/png (до 5 МБ) или видео mp4/mov (до 20 МБ, 3–60 с); 16:9, ширина от 640 px. '
+                            'Для поста в ленте News (placement=FEED_POST) — только фото, от 4:5 до 16:9, '
+                            'ширина от 720 px'},
+    'placement': {'type': 'string', 'enum': list(Placement.values),
+                  'description': 'Для какого места показа загружают; без поля — сообщение в канале'},
 }, 'required': ['file']}}
 
 
@@ -439,8 +455,12 @@ class AdMediaUploadView(generics.GenericAPIView):
         uploaded = request.FILES.get('file')
         if uploaded is None:
             return Response({'file': 'Прикрепите файл'}, status=status.HTTP_400_BAD_REQUEST)
+        placement = request.data.get('placement') or None
+        if placement is not None and placement not in Placement.values:
+            return Response({'placement': f'placement — одно из: {", ".join(Placement.values)}'},
+                            status=status.HTTP_400_BAD_REQUEST)
         try:
-            media = save_upload(request.user, uploaded)
+            media = save_upload(request.user, uploaded, placement)
         except MediaError as exc:
             return Response({'file': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         if media.status == AdMedia.Status.PROCESSING:

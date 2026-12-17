@@ -52,22 +52,32 @@ def last_hour(now=None):
 # ======================================= Redis → Postgres =======================================
 
 def save_hours(last, hours=SAVE_HOURS):
-    """Часы last, last − 1 ч, … из Redis выдачи → ServeTrafficHour. Возвращает число строк"""
+    """
+    Часы last, last − 1 ч, … из Redis выдачи → ServeTrafficHour. Возвращает число строк.
+    Лента News — в тех же строках клиента, своими полями (клиент только с лентой — строка с requests = 0)
+    """
     rows = []
     for back in range(hours):
         hour = last - timedelta(hours=back)
-        for (platform, version, product), (count, filled) in monitor.read_hour(monitor.hour_of(hour)).items():
+        name = monitor.hour_of(hour)
+        regular, feed = monitor.read_hour(name), monitor.read_hour(name, feed=True)
+        for client in sorted(set(regular) | set(feed)):
+            count, filled = regular.get(client, (0, 0))
+            feed_count, feed_filled = feed.get(client, (0, 0))
+            platform, version, product = client
             rows.append(ServeTrafficHour(hour=hour, platform=platform, app_version=version, user_agent=product,
-                                         requests=count, filled=min(filled, count)))
+                                         requests=count, filled=min(filled, count), feed_requests=feed_count,
+                                         feed_filled=min(feed_filled, feed_count)))
     if rows:
         ServeTrafficHour.objects.bulk_create(rows, update_conflicts=True, unique_fields=UNIQUE,
-                                             update_fields=['requests', 'filled'])
+                                             update_fields=['requests', 'filled', 'feed_requests', 'feed_filled'])
     return len(rows)
 
 
 def counts(hour):
-    """{клиент: (запросы, с объявлением)} за час из Postgres"""
-    return {row.client: (row.requests, row.filled) for row in ServeTrafficHour.objects.filter(hour=hour)}
+    """{клиент: (запросы, с объявлением)} за час из Postgres (без ленты News — у неё свои счётчики)"""
+    return {row.client: (row.requests, row.filled)
+            for row in ServeTrafficHour.objects.filter(hour=hour, requests__gt=0)}
 
 
 # ========================================= Падения =========================================
@@ -200,12 +210,22 @@ def test_message():
 
 # ======================================= Отчёт за сутки =======================================
 
-def day_totals(day):
-    """{клиент: (запросы, с объявлением)} за сутки day (date, по Ташкенту)"""
+def _day_rows(day):
     start = datetime.combine(day, time.min, tzinfo=S.tz())
-    rows = (ServeTrafficHour.objects.filter(hour__gte=start, hour__lt=start + timedelta(days=1))
+    return ServeTrafficHour.objects.filter(hour__gte=start, hour__lt=start + timedelta(days=1))
+
+
+def day_totals(day):
+    """{клиент: (запросы, с объявлением)} за сутки day (date, по Ташкенту), без ленты News"""
+    rows = (_day_rows(day).filter(requests__gt=0)
             .values('platform', 'app_version', 'user_agent').annotate(n=Sum('requests'), f=Sum('filled')))
     return {(row['platform'], row['app_version'], row['user_agent']): (row['n'], row['f']) for row in rows}
+
+
+def feed_day_totals(day):
+    """(запросы, с объявлением) ленты News за сутки — всех клиентов вместе"""
+    totals = _day_rows(day).aggregate(n=Sum('feed_requests'), f=Sum('feed_filled'))
+    return totals['n'] or 0, totals['f'] or 0
 
 
 def daily_report(day=None, send=True):
@@ -220,6 +240,11 @@ def daily_report(day=None, send=True):
         total_before = sum(n for n, _ in before.values())
         lines.append(f'Jami: {number(total)} serve, fill {fill(total_filled, total)} '
                      f'(oldingi kunga {change(total, total_before)})')
+    feed_count, feed_filled = feed_day_totals(day)
+    if feed_count:  # News lentasi — alohida qator (reklama u yerda yoqilgandan keyin)
+        lines.append(f'News lentasi: {number(feed_count)} serve, fill {fill(feed_filled, feed_count)} '
+                     f'(oldingi kunga {change(feed_count, feed_day_totals(day - timedelta(days=1))[0])})')
+    if today:
         ranked = sorted(today.items(), key=lambda item: -item[1][0])
         for client, (count, filled) in ranked[:REPORT_TOP]:
             previous = before.get(client, (0, 0))[0]

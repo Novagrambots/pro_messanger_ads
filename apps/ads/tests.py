@@ -33,6 +33,7 @@ TARGETING = {
     Placement.USERS_CHANNEL_MESSAGE: {'countries': ['UZ']},
     Placement.USERS_VIDEO_BANNER: {'countries': ['UZ']},
     Placement.USERS_BOT_BANNER: {'countries': ['UZ']},
+    Placement.FEED_POST: {'countries': ['UZ']},
 }
 
 
@@ -118,7 +119,8 @@ class AdCreateTests(TestCase):
         self.assertIn(key, response.data)
 
     def test_create_each_placement(self):
-        expected_format = {Placement.SEARCH: 'search', Placement.BOT: 'bot', Placement.CHANNEL_MESSAGE: 'channels'}
+        expected_format = {Placement.SEARCH: 'search', Placement.BOT: 'bot', Placement.CHANNEL_MESSAGE: 'channels',
+                           Placement.FEED_POST: 'feed'}
         for placement in Placement:
             with self.subTest(placement=placement):
                 response = create_ad(self.client, placement)
@@ -134,7 +136,7 @@ class AdCreateTests(TestCase):
                 op = Op.objects.get(order_id=ad.pk)
                 self.assertEqual((op.kind, op.reason, op.order_type), (Op.Kind.DEBIT, Op.Reason.CREATE, 'ads'))
 
-        self.assertEqual(balance_of(self.user).amount, Decimal('940000.00'))  # 6 × 10 000
+        self.assertEqual(balance_of(self.user).amount, Decimal('1000000.00') - len(Placement) * 10000)  # по 10 000
 
     def test_search_rules(self):
         for key, overrides in (

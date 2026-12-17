@@ -24,6 +24,8 @@ HOUR_TTL = int(timedelta(days=3).total_seconds())
 NONE = '-'  # части клиента нет (платформу не прислали, User-Agent без продукта…)
 SEP = '|'   # разделитель в поле хеша; в нормализованных частях его не бывает
 REQUESTS, FILLED = 'n', 'f'
+# Лента News — отдельные счётчики: её запросы не смешиваются с остальными и не влияют на алерты о падении
+FEED_REQUESTS, FEED_FILLED = 'fn', 'ff'
 # Первый продукт User-Agent: «Novagram/89 CFNetwork/… Darwin/…» → Novagram/89, «okhttp/3.14.9» → okhttp/3.14.9
 _UA_RE = re.compile(r'\s*([A-Za-z][A-Za-z0-9._-]{0,31})/([A-Za-z0-9._-]{1,24})')
 _last_error_log = 0.0
@@ -56,23 +58,27 @@ def field(kind, client):
     return SEP.join((kind, *client))
 
 
-def parse_field(name):
+def parse_field(name, kinds=(REQUESTS, FILLED)):
     """«n|ios|1.2|Novagram/89» → ('n', ('ios', '1.2', 'Novagram/89')); чужое поле → (None, None)"""
     parts = name.split(SEP)
-    if len(parts) != 4 or parts[0] not in (REQUESTS, FILLED):
+    if len(parts) != 4 or parts[0] not in kinds:
         return None, None
     return parts[0], tuple(parts[1:])
 
 
-def count_serve(client, filled):
-    """+1 запрос клиента в хеш текущего часа (и +1 «с объявлением», если оно нашлось)"""
+def count_serve(client, filled, feed=False):
+    """
+    +1 запрос клиента в хеш текущего часа (и +1 «с объявлением», если оно нашлось).
+    feed — запрос ленты News: в свои счётчики
+    """
     global _last_error_log
     key = hour_key(hour_of())
+    requests_kind, filled_kind = (FEED_REQUESTS, FEED_FILLED) if feed else (REQUESTS, FILLED)
     try:
         pipe = S.store().redis.pipeline(transaction=False)
-        pipe.hincrby(key, field(REQUESTS, client), 1)
+        pipe.hincrby(key, field(requests_kind, client), 1)
         if filled:
-            pipe.hincrby(key, field(FILLED, client), 1)
+            pipe.hincrby(key, field(filled_kind, client), 1)
         pipe.expire(key, HOUR_TTL)
         pipe.execute()
     except redis.RedisError:
@@ -82,13 +88,14 @@ def count_serve(client, filled):
             logger.warning('Счётчик мониторинга выдачи не записан: Redis выдачи недоступен')
 
 
-def read_hour(hour):
-    """Хеш часа → {клиент: [запросы, с объявлением]}"""
+def read_hour(hour, feed=False):
+    """Хеш часа → {клиент: [запросы, с объявлением]}; feed — счётчики ленты News"""
+    kinds = (FEED_REQUESTS, FEED_FILLED) if feed else (REQUESTS, FILLED)
     result = {}
     for name, value in S.store().redis.hgetall(hour_key(hour)).items():
-        kind, client = parse_field(name)
+        kind, client = parse_field(name, kinds)
         if kind is None:
             continue
         counts = result.setdefault(client, [0, 0])
-        counts[0 if kind == REQUESTS else 1] += int(value)
+        counts[0 if kind == kinds[0] else 1] += int(value)
     return result

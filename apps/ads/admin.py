@@ -1,8 +1,8 @@
 from django.contrib import admin, messages
 from django.db import transaction
 
-from apps.ads.models import (Ad, AdDailyStat, AdDecision, AdMedia, AdPricing, AdReport, AdRevision,
-                             AdStateError, LabelStyle, ServeTrafficHour)
+from apps.ads.models import (Ad, AdDailyStat, AdDecision, AdFeedDailyStat, AdMedia, AdPricing, AdReport,
+                             AdRevision, AdStateError, LabelStyle, ServeTrafficHour)
 from apps.ads.serving.store import ServingUnavailable
 
 
@@ -37,6 +37,13 @@ class AdDailyStatInline(ReadOnlyInline):
     readonly_fields = fields
 
 
+class AdFeedDailyStatInline(ReadOnlyInline):
+    """Показы в ленте News по лентам (входят в статистику за сутки выше)"""
+    model = AdFeedDailyStat
+    fields = ('date', 'feed', 'views', 'free_views', 'clicks', 'actions', 'spent')
+    readonly_fields = fields
+
+
 @admin.register(Ad)
 class AdAdmin(admin.ModelAdmin):
     """
@@ -47,12 +54,12 @@ class AdAdmin(admin.ModelAdmin):
     """
     list_display = ('title', 'user', 'placement', 'status', 'label_style', 'cpm', 'budget', 'spent', 'refunded',
                     'created_at')
-    list_filter = ('status', 'placement', 'label_style')
+    list_filter = ('status', 'placement', 'label_style', 'show_in_feed')
     search_fields = ('title', 'url', 'user__username', 'user__adgram_username')
     list_select_related = ('user',)
     list_per_page = 30
     actions = ['approve_ads', 'decline_ads', 'block_ads', 'label_novagram', 'label_plain']
-    inlines = [AdRevisionInline, AdDecisionInline, AdDailyStatInline]
+    inlines = [AdRevisionInline, AdDecisionInline, AdDailyStatInline, AdFeedDailyStatInline]
 
     def has_add_permission(self, request):
         return False
@@ -181,8 +188,8 @@ class AdMediaAdmin(admin.ModelAdmin):
 @admin.register(AdReport)
 class AdReportAdmin(admin.ModelAdmin):
     """Жалобы зрителей — только просмотр (пометить просмотренной — через API модерации)"""
-    list_display = ('ad', 'reason', 'status', 'details', 'created_at', 'reviewed_by')
-    list_filter = ('status', 'reason')
+    list_display = ('ad', 'reason', 'slot', 'status', 'details', 'created_at', 'reviewed_by')
+    list_filter = ('status', 'reason', 'slot')
     search_fields = ('ad__title', 'details')
     list_select_related = ('ad', 'reviewed_by')
 
@@ -202,7 +209,8 @@ class AdReportAdmin(admin.ModelAdmin):
 @admin.register(ServeTrafficHour)
 class ServeTrafficHourAdmin(admin.ModelAdmin):
     """Трафик выдачи по часам и клиентам — только просмотр (пишет задача мониторинга)"""
-    list_display = ('hour', 'platform', 'user_agent', 'app_version', 'requests', 'filled', 'fill_rate_percent')
+    list_display = ('hour', 'platform', 'user_agent', 'app_version', 'requests', 'filled', 'fill_rate_percent',
+                    'feed_requests', 'feed_filled')
     list_filter = ('platform', 'user_agent', 'app_version')
     date_hierarchy = 'hour'
 

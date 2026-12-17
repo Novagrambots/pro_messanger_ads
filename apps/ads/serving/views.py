@@ -15,7 +15,7 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
-from apps.ads.models import Ad, AdReport
+from apps.ads.models import Ad, AdReport, Feed
 from apps.common.permissions import has_server_api_key
 from apps.directories.telegram import normalize_username
 
@@ -32,6 +32,8 @@ CHANNEL_ID_RE = re.compile(r'-100\d{10,13}')  # id канала как в Bot AP
 COUNTRY_RE = re.compile(r'[A-Za-z]{2}')        # phone_country — ISO-2 из кода номера телефона
 MAX_REPORT_DETAILS = 500
 CLIENT_FIELDS = ('lang', 'platform', 'app_version', 'phone_country')
+FEED_MAX_ADS = 5          # context.max_ads ленты — от 1 до 5
+FEED_DEFAULT_MAX_ADS = 3  # приложение не прислало max_ads
 _last_outage_log = 0.0
 
 
@@ -133,9 +135,11 @@ def serve(request):
     if error:
         return error
 
-    slot = data.get('placement')  # место в приложении: SEARCH, BOT, CHANNEL_MESSAGE, VIDEO
+    slot = data.get('placement')  # место в приложении: SEARCH, BOT, CHANNEL_MESSAGE, VIDEO, FEED (NEWS_FEED)
+    if isinstance(slot, str):
+        slot = Slot.ALIASES.get(slot, slot)
     if slot not in Slot.ALL:
-        return _error(f'placement — одно из: {", ".join(Slot.ALL)}', 400)
+        return _error(f'placement — одно из: {", ".join((*Slot.ALL, *Slot.ALIASES))}', 400)
     context = data.get('context') or {}
     if not isinstance(context, dict):
         return _error('context — объект', 400)
@@ -156,6 +160,18 @@ def serve(request):
         key = _bot_username(context.get('bot_username'))
         if key is None:
             return _error('context.bot_username — имя бота в Telegram', 400)
+    elif slot == Slot.FEED:
+        feed = context.get('feed')
+        if feed is None:
+            feed = Feed.FOR_YOU.value  # не прислали (у обоих приложений обе ленты, но первое ТЗ Android без поля)
+        elif feed not in Feed.values:
+            return _error(f'context.feed — одно из: {", ".join(Feed.values)} (или не присылать)', 400)
+        max_ads = context.get('max_ads')
+        if max_ads is None:
+            max_ads = FEED_DEFAULT_MAX_ADS
+        elif isinstance(max_ads, bool) or not isinstance(max_ads, int) or not 1 <= max_ads <= FEED_MAX_ADS:
+            return _error(f'context.max_ads — целое от 1 до {FEED_MAX_ADS}', 400)
+        return _serve_feed(request, data, viewer, feed, max_ads)
     else:
         key = _channel_id(context.get('channel_id'))
         if key is None:
@@ -195,6 +211,44 @@ def serve(request):
     response = {'ads': ads, 'ttl_seconds': settings.ADS_CACHE_TTL}
     if video is not None:
         response.update(start_delay=video['start_delay'], between_delay=video['between_delay'])
+    return JsonResponse(response)
+
+
+def _serve_feed(request, data, viewer, feed, max_ads):
+    """
+    Лента News: до min(max_ads, «объявлений в ответе» из админки) объявлений — порядок ответа = порядок в ленте —
+    и где их ставить: первое после поста first_after_posts, дальше каждые posts_between постов.
+    Пустой ответ (нет подходящих, реклама в ленте выключена или не в этой ленте) — без чисел: приложение
+    покажет рекламу Telegram. Канала у ленты нет: в историю зрителя ничего не пишем, партнёру не начисляем
+    """
+    try:
+        limited, history = S.rate_limit_and_history(
+            [('serve', viewer, settings.ADS_RATE_VIEWER_SERVE), ('ip', geo.client_ip(request), settings.ADS_RATE_IP)],
+            viewer, read_history=True)
+        if limited:
+            return _error('Слишком много запросов', 429)
+        snap = snapshot.current()
+        rules = snap.world.feed
+        entries = []
+        if rules.enabled and feed in rules.feeds:
+            profile = viewer_profile(snap, data, request, history)
+            skip_users = selection.skips_user_accounts(data.get('platform'), data.get('app_version'))
+            entries = selection.pick_many(snap, Slot.FEED, feed, viewer, min(max_ads, rules.max_ads),
+                                          profile=profile, skip_user_accounts=skip_users)
+    except (redis.RedisError, DatabaseError):
+        _log_outage('Выдача объявлений недоступна')
+        return JsonResponse({'ads': [], 'ttl_seconds': settings.ADS_EMPTY_TTL})
+
+    monitor.count_serve(monitor.client_of(data.get('platform'), data.get('app_version'),
+                                          request.META.get('HTTP_USER_AGENT')), filled=bool(entries), feed=True)
+
+    context = tokens.context_hash(Slot.FEED, feed)
+    ads = [_public_ad(entry, request, tokens.issue(entry.id, viewer, entry.placement, context, feed=feed))
+           for entry in entries]
+    response = {'ads': ads}
+    if ads:
+        response.update(first_after_posts=rules.first_after_posts, posts_between=rules.posts_between)
+    response['ttl_seconds'] = settings.ADS_CACHE_TTL
     return JsonResponse(response)
 
 
@@ -252,7 +306,8 @@ def report(request):
         if not Ad.objects.filter(pk=token.ad_id).exists():
             return _error('Объявление не найдено', 404)
         _, created = AdReport.objects.get_or_create(
-            ad_id=token.ad_id, viewer_key=viewer, defaults={'reason': reason, 'details': details.strip()})
+            ad_id=token.ad_id, viewer_key=viewer,
+            defaults={'reason': reason, 'details': details.strip(), 'slot': token.slot})
     except DatabaseError:
         _log_outage('Жалоба не сохранена: база недоступна')
         return _error('Жалобы временно не принимаются, попробуйте позже', 503)

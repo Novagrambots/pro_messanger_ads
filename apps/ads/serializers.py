@@ -6,6 +6,7 @@ from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.ads import stats, validators
+from apps.ads.media import ERR_FEED_VIDEO, frame_error
 from apps.ads.models import (MEDIA_PLACEMENTS, TABLE_COLUMNS, ActionType, Ad, AdDraft, AdMedia, AdPricing,
                              AdRevision, AdStateError, InitialStatus, LabelStyle, Placement, default_schedule)
 from apps.billing.models import MoneyOperation
@@ -61,11 +62,14 @@ class AdRevisionSerializer(serializers.ModelSerializer):
 
 
 def resolve_media(user, media_id, placement):
-    """Медиа для объявления: только своё, готовое и только у сообщения в канале"""
+    """
+    Медиа для объявления: только своё, готовое, только у сообщения в канале и поста в ленте News —
+    и с кадром для этого места показа (у поста в ленте он свой, media.frame_error; и там — только фото)
+    """
     if media_id is None:
         return None
     if placement not in MEDIA_PLACEMENTS:
-        raise serializers.ValidationError('Фото и видео — только у сообщения в канале')
+        raise serializers.ValidationError('Фото и видео — только у сообщения в канале и поста в ленте News')
     media = AdMedia.objects.filter(pk=media_id, user=user).first()
     if media is None:
         raise serializers.ValidationError('Медиа не найдено')  # чужое — тоже «не найдено»
@@ -73,10 +77,19 @@ def resolve_media(user, media_id, placement):
         raise serializers.ValidationError('Видео ещё обрабатывается — дождитесь статуса READY')
     if media.status == AdMedia.Status.FAILED:
         raise serializers.ValidationError(f'Медиа не прошло проверку: {media.error}')
+    if placement == Placement.FEED_POST and media.media_type == AdMedia.MediaType.VIDEO:
+        raise serializers.ValidationError(ERR_FEED_VIDEO)
+    error = frame_error(media.width, media.height, placement) if media.width and media.height else None
+    if error:
+        raise serializers.ValidationError(error)
     return media
 
 
 ERR_MEDIA_WITH_PICTURE = 'Фото канала не показывается вместе с медиа — уберите одно из двух'
+ERR_FEED_PICTURE = 'В ленте News фото канала у поста показывается всегда — галочка не нужна'
+SHOW_IN_FEED_HELP = ('Только у «Пользователи: сообщение в канале»: показывать объявление и в ленте News (как пост; '
+                     'с видео — не показывается, в ленте только фото). По умолчанию — нет; меняется сразу, '
+                     'без модерации')
 LABEL_STYLE_HELP = ('Подпись в приложении: NOVAGRAM — «ad by Novagram», PLAIN — просто «Реклама», как у Telegram. '
                     'Выбирает только модератор / суперадмин; меняется сразу, без модерации')
 
@@ -93,7 +106,7 @@ TARGETING_SUMMARY = {
 
 class AdSerializer(serializers.ModelSerializer):
     """Объявление глазами владельца (список и детали): + показы, клики, действия и метрики, как у Telegram"""
-    ad_format = serializers.CharField(read_only=True, help_text='search / bot / users / channels')
+    ad_format = serializers.CharField(read_only=True, help_text='search / bot / users / channels / feed')
     budget = MoneyField(help_text='Всего внесено в бюджет')
     spent = MoneyField()
     refunded = MoneyField()
@@ -124,7 +137,7 @@ class AdSerializer(serializers.ModelSerializer):
         model = Ad
         fields = [
             'id', 'placement', 'ad_format', 'title', 'text', 'url', 'promoted_peer', 'show_channel_picture',
-            'other_info', 'media', 'label_style',
+            'other_info', 'media', 'label_style', 'show_in_feed',
             'cpm', 'budget', 'spent', 'refunded', 'remaining_budget', 'daily_limit', 'views_per_user_per_day',
             'status', 'initial_status', 'start_date', 'end_date', 'schedule', 'targeting', 'targeting_summary',
             'views', 'opened_video', 'clicks', 'actions', 'action_type', 'ctr', 'cvr', 'cpc', 'cpa',
@@ -188,9 +201,11 @@ class AdCreateSerializer(serializers.Serializer):
     show_channel_picture = serializers.BooleanField(required=False, default=False)
     other_info = serializers.CharField(required=False, allow_blank=True, default='', max_length=255)
     media = serializers.UUIDField(required=False, allow_null=True, default=None,
-                                  help_text='id загруженного медиа (READY); только у сообщения в канале')
+                                  help_text='id загруженного медиа (READY); только у сообщения в канале и поста '
+                                            'в ленте News (у поста — только фото)')
     label_style = serializers.ChoiceField(choices=LabelStyle.choices, required=False, default=LabelStyle.NOVAGRAM,
                                           help_text=LABEL_STYLE_HELP)
+    show_in_feed = serializers.BooleanField(required=False, default=False, help_text=SHOW_IN_FEED_HELP)
     cpm = serializers.IntegerField(min_value=1, help_text='Цена 1000 показов, целые сумы')
     budget = serializers.DecimalField(max_digits=19, decimal_places=2, min_value=Decimal('0.01'),
                                       help_text='У пользователя AdGram — целые сумы')
@@ -248,6 +263,8 @@ class AdCreateSerializer(serializers.Serializer):
         data['promoted_peer'] = promoted_peer
         if placement == Placement.SEARCH and data['show_channel_picture']:
             errors['show_channel_picture'] = 'В рекламе в поиске фото канала нет'
+        if placement == Placement.FEED_POST and data['show_channel_picture']:
+            errors['show_channel_picture'] = ERR_FEED_PICTURE
         data['schedule'] = check('schedule', lambda: validators.check_schedule(placement, data['schedule']))
         data['targeting'] = check(
             'targeting', lambda: validators.validate_targeting(placement, data['targeting'], promoted_peer,
@@ -298,7 +315,7 @@ class AdCreateSerializer(serializers.Serializer):
 # Что владелец может менять: сразу (настройки и title) или через модерацию (креатив).
 # Остальное отдаёт 400 с причиной
 SETTINGS_FIELDS = {'title', 'cpm', 'daily_limit', 'views_per_user_per_day', 'status', 'start_date', 'end_date',
-                   'schedule', 'label_style'}
+                   'schedule', 'label_style', 'show_in_feed'}
 EDITABLE_FIELDS = SETTINGS_FIELDS | set(AdRevision.CREATIVE_FIELDS)
 FORBIDDEN_FIELD_MESSAGES = {
     'targeting': 'Таргетинг после создания не меняется',
@@ -329,6 +346,7 @@ class AdUpdateSerializer(serializers.Serializer):
     end_date = serializers.DateTimeField(required=False, allow_null=True)
     schedule = serializers.JSONField(required=False)
     label_style = serializers.ChoiceField(choices=LabelStyle.choices, required=False, help_text=LABEL_STYLE_HELP)
+    show_in_feed = serializers.BooleanField(required=False, help_text=SHOW_IN_FEED_HELP)
 
     def to_internal_value(self, data):
         if isinstance(data, dict):
@@ -344,6 +362,8 @@ class AdUpdateSerializer(serializers.Serializer):
     def validate_show_channel_picture(self, value):
         if value and self.instance.placement == Placement.SEARCH:
             raise serializers.ValidationError('В рекламе в поиске фото канала нет')
+        if value and self.instance.placement == Placement.FEED_POST:
+            raise serializers.ValidationError(ERR_FEED_PICTURE)
         return value
 
     def validate_start_date(self, value):
